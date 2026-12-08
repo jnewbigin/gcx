@@ -55,6 +55,24 @@ func ParseStreamSelector(expr string) ([]LabelMatcher, []LineFilter, bool) {
 	return matchers, lineFilters, true
 }
 
+// IsLogQuery reports whether expr is shaped like a LogQL log query, which
+// always starts with a {...} stream selector once leading whitespace and
+// # comment lines are skipped. Metric queries start with a function,
+// aggregation or literal instead. It does not validate the rest of expr.
+func IsLogQuery(expr string) bool {
+	for {
+		expr = strings.TrimSpace(expr)
+		if !strings.HasPrefix(expr, "#") {
+			return strings.HasPrefix(expr, "{")
+		}
+		_, rest, found := strings.Cut(expr, "\n")
+		if !found {
+			return false
+		}
+		expr = rest
+	}
+}
+
 // splitSelector separates the leading {...} stream selector from the
 // remainder of the expression.
 func splitSelector(expr string) (string, string, bool) {

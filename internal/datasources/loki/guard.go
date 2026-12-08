@@ -57,14 +57,8 @@ func newQueryGuard(cfgCtx *config.Context, cfg config.NamespacedRESTConfig, clie
 // check assesses the query and returns a non-nil error when it must not run.
 // Warnings go to stderr only: stdout belongs to the command's result.
 func (g *queryGuard) check(ctx context.Context, datasourceUID, expr string, isRange bool, start, end, now time.Time) error {
-	log := logging.FromContext(ctx)
-
-	policy, fallbackReason := g.policy.fetch(ctx, now)
-	if fallbackReason != "" {
-		log.Warn("Loki query policy unavailable, using the built-in default (shadow, 50 GiB, 24h)", slog.String("reason", fallbackReason))
-	}
-	if policy.Mode == modeOff {
-		log.Info("Loki query guardrail is off for this tenant", slog.String("policy_source", policy.Source))
+	policy, active := g.activePolicy(ctx, now)
+	if !active {
 		return nil
 	}
 
@@ -77,6 +71,43 @@ func (g *queryGuard) check(ctx context.Context, datasourceUID, expr string, isRa
 		start, end = now.Add(-time.Minute), now
 	}
 	d := lokiguard.Assess(ctx, lokiguard.Query{LogQL: expr, Start: start, End: end}, policy.guardPolicy(), stats)
+	return g.enforce(ctx, d, policy)
+}
+
+// checkSelectors applies only the stream-selector check to expr, under the
+// tenant policy's mode: a time window and byte budget do not apply to a query
+// that scans no historical range. It returns a non-nil error when expr must
+// not run, and makes no index/stats request.
+func (g *queryGuard) checkSelectors(ctx context.Context, expr string, now time.Time) error {
+	policy, active := g.activePolicy(ctx, now)
+	if !active {
+		return nil
+	}
+	d := lokiguard.Assess(ctx, lokiguard.Query{LogQL: expr, Instant: true}, lokiguard.Policy{}, nil)
+	return g.enforce(ctx, d, policy)
+}
+
+// activePolicy returns the tenant policy, or the built-in default when it
+// cannot be fetched, and reports false when the tenant has the guard off.
+func (g *queryGuard) activePolicy(ctx context.Context, now time.Time) (queryPolicy, bool) {
+	log := logging.FromContext(ctx)
+
+	policy, fallbackReason := g.policy.fetch(ctx, now)
+	if fallbackReason != "" {
+		log.Warn("Loki query policy unavailable, using the built-in default (shadow, 50 GiB, 24h)", slog.String("reason", fallbackReason))
+	}
+	if policy.Mode == modeOff {
+		log.Info("Loki query guardrail is off for this tenant", slog.String("policy_source", policy.Source))
+		return policy, false
+	}
+	return policy, true
+}
+
+// enforce turns a guard decision into the command's behaviour under policy:
+// it logs the decision and returns a non-nil error when the query must not
+// run. Warnings go to stderr only.
+func (g *queryGuard) enforce(ctx context.Context, d lokiguard.Decision, policy queryPolicy) error {
+	log := logging.FromContext(ctx)
 
 	reasonKinds := make([]string, len(d.Reasons))
 	for i, r := range d.Reasons {
@@ -244,4 +275,24 @@ func guardQuery(ctx context.Context, cfgCtx *config.Context, cfg config.Namespac
 		return nil
 	}
 	return g.check(ctx, datasourceUID, expr, isRange, start, end, now)
+}
+
+// guardTail runs the Cloud guardrail for a live tail when it applies to the
+// target. A tail that replays history (replay true, from start to now) is
+// assessed like a range query over that window; a tail of new entries only
+// gets the stream-selector check, since it scans no history. It is a no-op
+// for self-hosted targets and when force is set.
+func guardTail(ctx context.Context, cfgCtx *config.Context, cfg config.NamespacedRESTConfig, client *loki.Client, stderr io.Writer, force bool, datasourceUID, expr string, replay bool, start, now time.Time) error {
+	g := newQueryGuard(cfgCtx, cfg, client, stderr)
+	if g == nil {
+		return nil
+	}
+	if force {
+		logging.FromContext(ctx).Info("Loki query guardrail bypassed by --force")
+		return nil
+	}
+	if replay {
+		return g.check(ctx, datasourceUID, expr, true, start, now, now)
+	}
+	return g.checkSelectors(ctx, expr, now)
 }

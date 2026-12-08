@@ -127,6 +127,83 @@ func TestGuardedCmds_ForceBypassesTheGuard(t *testing.T) {
 	}
 }
 
+// The fake Grafana answers the tail request without a WebSocket upgrade, so a
+// tail that gets past the guard fails with "Endpoint not available"; that
+// failure proves the guard let it through.
+func TestGuardedTailCmd(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args        []string
+		wantSummary string
+		wantStats   bool
+		wantTail    bool
+	}{
+		"wide selector is blocked without an index/stats estimate": {
+			args:        []string{`{app=~".+"}`},
+			wantSummary: gcxerrors.SummaryQueryBlocked,
+		},
+		"selective selector runs without an index/stats estimate": {
+			args:        []string{`{app="foo"}`},
+			wantSummary: gcxerrors.SummaryEndpointNotAvailable,
+			wantTail:    true,
+		},
+		"replay window over budget is blocked": {
+			args:        []string{`{app="foo"}`, "--since", "1h"},
+			wantSummary: gcxerrors.SummaryQueryBlocked,
+			wantStats:   true,
+		},
+		"force bypasses the guard": {
+			args:        []string{`{app=~".+"}`, "--since", "1h", "--force"},
+			wantSummary: gcxerrors.SummaryEndpointNotAvailable,
+			wantTail:    true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stdout, _, stats, tails, err := execGuardedTailCmd(t, append([]string{"-d", "loki-uid"}, tc.args...)...)
+
+			var de gcxerrors.DetailedError
+			require.ErrorAs(t, err, &de)
+			assert.Equal(t, tc.wantSummary, de.Summary)
+			assert.Equal(t, tc.wantStats, stats > 0, "index/stats requests: %d", stats)
+			assert.Equal(t, tc.wantTail, tails > 0, "tail requests: %d", tails)
+			assert.Empty(t, stdout)
+		})
+	}
+}
+
+// execGuardedTailCmd runs the tail command in agent mode under an enforcing
+// policy. It returns stdout, stderr, the number of index/stats and tail
+// requests that reached Grafana, and the command error.
+func execGuardedTailCmd(t *testing.T, args ...string) (string, string, int, int, error) {
+	t.Helper()
+
+	policySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(enforcePolicy))
+	}))
+	defer policySrv.Close()
+	dsloki.SetPolicyURLOverride(t, policySrv.URL)
+
+	prev := agent.IsAgentMode()
+	agent.SetFlag(true)
+	t.Cleanup(func() { agent.SetFlag(prev) })
+
+	var indexStatsRequests, tailRequests int
+	srv := newGuardTestServer(t, &indexStatsRequests, &tailRequests)
+	defer srv.Close()
+
+	loader := &providers.ConfigLoader{}
+	loader.SetConfigFile(writeGuardTestConfig(t, srv.URL))
+
+	root := &cobra.Command{Use: "test", SilenceUsage: true, SilenceErrors: true}
+	root.AddCommand(dsloki.TailCmd(loader))
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs(append([]string{"tail"}, args...))
+
+	err := root.Execute()
+	return stdout.String(), stderr.String(), indexStatsRequests, tailRequests, err
+}
+
 func TestGuardedCmd_AutoApproveDoesNotBypassTheGuard(t *testing.T) {
 	t.Setenv("GCX_AUTO_APPROVE", "true")
 	_, _, queries, err := execGuardedCmd(t, true, enforcePolicy, dsloki.QueryCmd, "query", "-d", "loki-uid", `{app="foo"}`, "--since", "1h")

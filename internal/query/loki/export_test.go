@@ -1,5 +1,7 @@
 package loki
 
+import "time"
+
 // Test helpers — expose internal path builders for external test package.
 
 func (c *Client) BuildLabelsPath(datasourceUID string) string {
@@ -21,6 +23,11 @@ func (c *Client) BuildPatternsPath(datasourceUID string) string {
 // ConvertGrafanaResponse exposes convertGrafanaResponse for testing.
 func ConvertGrafanaResponse(resp *GrafanaQueryResponse) *QueryResponse {
 	return convertGrafanaResponse(resp)
+}
+
+// SetBackoff replaces the delay before each reconnect attempt.
+func (t *Tail) SetBackoff(backoff func(attempt int) time.Duration) {
+	t.backoff = backoff
 }
 
 // ParseLabels exposes parseLabels for testing.

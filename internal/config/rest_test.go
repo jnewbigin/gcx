@@ -193,6 +193,58 @@ func TestNewNamespacedRESTConfig_PayloadDumpIsInnermost(t *testing.T) {
 	}
 }
 
+func TestNamespacedRESTConfig_AuthHeader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	tests := map[string]struct {
+		grafana *config.GrafanaConfig
+		want    string
+	}{
+		"oauth proxy sends the access token": {
+			grafana: &config.GrafanaConfig{
+				Server:              server.URL,
+				ProxyEndpoint:       server.URL,
+				OAuthToken:          "gat_test",
+				OAuthRefreshToken:   "gar_test",
+				OAuthTokenExpiresAt: time.Now().Add(2 * time.Hour).Format(time.RFC3339),
+			},
+			want: "Bearer gat_test",
+		},
+		"service account token": {
+			grafana: &config.GrafanaConfig{Server: server.URL, APIToken: "glsa_test"},
+			want:    "Bearer glsa_test",
+		},
+		"basic auth": {
+			grafana: &config.GrafanaConfig{Server: server.URL, User: "admin", Password: "secret"},
+			want:    "Basic YWRtaW46c2VjcmV0",
+		},
+		"no credentials": {
+			grafana: &config.GrafanaConfig{Server: server.URL},
+			want:    "",
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			tc.grafana.StackID = 12345
+			restCfg, err := config.NewNamespacedRESTConfig(t.Context(), config.Context{Grafana: tc.grafana})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			header, err := restCfg.AuthHeader(t.Context())
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := header.Get("Authorization"); got != tc.want {
+				t.Fatalf("Authorization = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNamespacedRESTConfig_StackID(t *testing.T) {
 	cases := []struct {
 		namespace string

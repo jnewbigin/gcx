@@ -70,6 +70,30 @@ func (n *NamespacedRESTConfig) FreshOAuthToken(ctx context.Context) (string, err
 	return n.oauthTransport.FreshToken(ctx)
 }
 
+// AuthHeader returns the Authorization header the configured transport would
+// add to a request: a fresh OAuth access token in OAuth proxy mode (refreshing
+// it first when it is near expiry), otherwise the configured bearer token or
+// basic-auth credentials. It returns an empty header when the config
+// authenticates through TLS client certificates alone or carries no
+// credentials. A failed OAuth refresh is returned as an error.
+func (n *NamespacedRESTConfig) AuthHeader(ctx context.Context) (http.Header, error) {
+	header := http.Header{}
+	switch {
+	case n.oauthTransport != nil:
+		token, err := n.oauthTransport.FreshToken(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("token refresh failed: %w", err)
+		}
+		header.Set("Authorization", "Bearer "+token)
+	case n.BearerToken != "":
+		header.Set("Authorization", "Bearer "+n.BearerToken)
+	case n.Username != "" || n.Password != "":
+		req := &http.Request{Header: header}
+		req.SetBasicAuth(n.Username, n.Password)
+	}
+	return header, nil
+}
+
 // SetOnRefresh registers a callback that is invoked after a successful OAuth
 // token refresh. This allows the call site (which has access to the config
 // source) to persist refreshed tokens back to the config file.

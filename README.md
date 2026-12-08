@@ -298,6 +298,8 @@ gcx metrics metadata
 
 # LogQL queries
 gcx logs query '{app="nginx"} |= "error"' --since 1h
+# Follow new lines as they arrive, until Ctrl-C
+gcx logs tail '{app="nginx"} |= "error"'
 # Use a LogQL metric query for complete counts
 gcx logs metrics 'count_over_time({app="nginx"}[1h])'
 gcx logs labels

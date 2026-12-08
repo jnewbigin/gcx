@@ -650,6 +650,7 @@
  "gcx logs query": "finite",
  "gcx logs query-patterns": "finite",
  "gcx logs series": "finite",
+ "gcx logs tail": "stream",
  "gcx metrics adaptive exemptions create": "finite",
  "gcx metrics adaptive exemptions delete": "finite",
  "gcx metrics adaptive exemptions get": "finite",

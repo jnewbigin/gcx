@@ -164,6 +164,30 @@ func FormatQueryRaw(w io.Writer, resp *QueryResponse) error {
 	return nil
 }
 
+// FormatTailText writes one line per entry of a tailed stream: the UTC
+// RFC 3339 timestamp, the stream's visible labels in braces, and the line
+// body. It returns the first write error.
+func FormatTailText(w io.Writer, stream StreamEntry) error {
+	labels := "{" + formatVisibleLabels(stream.Stream) + "}"
+	for _, entry := range stream.Values {
+		if _, err := fmt.Fprintf(w, "%s %s %s\n", formatHumanTimestamp(entry.Timestamp), labels, entry.Line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FormatTailRaw writes the body of each entry of a tailed stream on its own
+// line. It returns the first write error.
+func FormatTailRaw(w io.Writer, stream StreamEntry) error {
+	for _, entry := range stream.Values {
+		if _, err := fmt.Fprintln(w, entry.Line); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func FormatLabelsTable(w io.Writer, resp *LabelsResponse) error {
 	t := style.NewTable("LABEL")
 	for _, label := range resp.Data {

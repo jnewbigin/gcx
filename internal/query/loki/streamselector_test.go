@@ -90,3 +90,24 @@ func TestParseStreamSelector_InvalidEscapeFallsBack(t *testing.T) {
 	_, _, ok := loki.ParseStreamSelector(`{app="foo\zbar"}`)
 	assert.False(t, ok)
 }
+
+func TestIsLogQuery(t *testing.T) {
+	tests := map[string]struct {
+		expr string
+		want bool
+	}{
+		"bare selector":          {expr: `{app="foo"}`, want: true},
+		"selector with pipeline": {expr: `  {app="foo"} |= "error" | json`, want: true},
+		"leading comment line":   {expr: "# checkout errors\n{app=\"foo\"}", want: true},
+		"range aggregation":      {expr: `rate({app="foo"}[5m])`, want: false},
+		"vector aggregation":     {expr: `sum by (pod) (count_over_time({app="foo"}[1m]))`, want: false},
+		"literal":                {expr: `vector(1)`, want: false},
+		"comment only":           {expr: `# nothing here`, want: false},
+		"empty":                  {expr: ``, want: false},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, loki.IsLogQuery(tc.expr))
+		})
+	}
+}
