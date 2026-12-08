@@ -115,7 +115,11 @@ func (c *collector) handler() loki.TailHandler {
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			for _, e := range s.Values {
-				c.lines = append(c.lines, s.Stream["app"]+":"+e.Line)
+				line := s.Stream["app"] + ":" + e.Line
+				if id := e.StructuredMetadata["trace_id"]; id != "" {
+					line += "#" + id
+				}
+				c.lines = append(c.lines, line)
 			}
 			if c.want > 0 && len(c.lines) >= c.want {
 				c.cancel()
@@ -194,52 +198,140 @@ func TestTail_Run_DeliversEntries(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c := &collector{want: 3, cancel: cancel}
-	var metadata map[string]string
-	h := c.handler()
-	entries := h.Entries
-	h.Entries = func(s loki.StreamEntry) error {
-		for _, e := range s.Values {
-			if e.StructuredMetadata != nil {
-				metadata = e.StructuredMetadata
-			}
-		}
-		return entries(s)
-	}
 
-	err := openTail(t, newTailClient(t, srv.URL), loki.TailRequest{Query: `{app=~"a|b"}`}).Run(ctx, h)
+	err := openTail(t, newTailClient(t, srv.URL), loki.TailRequest{Query: `{app=~"a|b"}`}).Run(ctx, c.handler())
 
 	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, []string{"a:one", "a:two", "b:three"}, c.lines)
-	assert.Equal(t, map[string]string{"trace_id": "abc"}, metadata)
+	assert.Equal(t, []string{"a:one", "a:two#abc", "b:three"}, c.lines)
 	assert.Equal(t, 2, c.dropped)
 	assert.Empty(t, c.reconnects)
 }
 
-func TestTail_Run_ResumesWithoutRepeatingEntries(t *testing.T) {
+func TestTail_Run_ShouldDeliverEachEntryOnce(t *testing.T) {
+	tests := map[string]struct {
+		// connections holds the frame each connection sends. Every connection
+		// but the last hangs up after its frame.
+		connections []string
+		want        []string
+	}{
+		"replayed boundary entries are dropped after a resume": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["100","one"],["200","two"],["200","three"]]}]}`,
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","two"],["200","three"],["200","four"],["300","five"]]}]}`,
+			},
+			want: []string{"a:one", "a:two", "a:three", "a:four", "a:five"},
+		},
+		"identical live entries are all delivered": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","retry"],["200","retry"],["300","done"]]}]}`,
+			},
+			want: []string{"a:retry", "a:retry", "a:done"},
+		},
+		"live entries that differ only in metadata are all delivered": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","GET /",{"trace_id":"t1"}],["200","GET /",{"trace_id":"t2"}]]}]}`,
+			},
+			want: []string{"a:GET /#t1", "a:GET /#t2"},
+		},
+		"a replayed entry with new metadata is not a repeat": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","GET /",{"trace_id":"t1"}]]}]}`,
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","GET /",{"trace_id":"t1"}],["200","GET /",{"trace_id":"t2"}]]}]}`,
+			},
+			want: []string{"a:GET /#t1", "a:GET /#t2"},
+		},
+		"a repeated entry is dropped only as often as it was delivered": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","retry"],["200","retry"]]}]}`,
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","retry"],["200","retry"],["200","retry"]]}]}`,
+			},
+			want: []string{"a:retry", "a:retry", "a:retry"},
+		},
+		"the same line on another stream is not a repeat": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","boot"]]}]}`,
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","boot"]]},{"stream":{"app":"b"},"values":[["200","boot"]]}]}`,
+			},
+			want: []string{"a:boot", "b:boot"},
+		},
+		"expectations survive a reconnect that delivers nothing": {
+			connections: []string{
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","two"]]}]}`,
+				`{"streams":[]}`,
+				`{"streams":[{"stream":{"app":"a"},"values":[["200","two"],["300","three"]]}]}`,
+			},
+			want: []string{"a:two", "a:three"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			last := len(tc.connections) - 1
+			srv := newTailServer(t, func(n int, w http.ResponseWriter, r *http.Request) {
+				upgradeAndSend(t, w, r, n < last, tc.connections[min(n, last)])
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c := &collector{want: len(tc.want), cancel: cancel}
+
+			err := openTail(t, newTailClient(t, srv.URL), loki.TailRequest{Query: `{app=~"a|b"}`}).Run(ctx, c.handler())
+
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, tc.want, c.lines)
+			assert.Len(t, c.reconnects, last)
+		})
+	}
+}
+
+func TestTail_Run_ShouldResumeFromNewestDeliveredEntry(t *testing.T) {
 	srv := newTailServer(t, func(n int, w http.ResponseWriter, r *http.Request) {
-		switch n {
-		case 0:
-			upgradeAndSend(t, w, r, true,
-				`{"streams":[{"stream":{"app":"a"},"values":[["100","one"],["200","two"],["200","three"]]}]}`)
-		default:
-			// Loki replays from the resume point, so the entries at 200 come again.
-			upgradeAndSend(t, w, r, false,
-				`{"streams":[{"stream":{"app":"a"},"values":[["200","two"],["200","three"],["200","four"],["300","five"]]}]}`)
-		}
+		upgradeAndSend(t, w, r, n == 0, `{"streams":[{"stream":{"app":"a"},"values":[["100","one"],["200","two"]]}]}`)
 	})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	c := &collector{want: 5, cancel: cancel}
+	var resumedFrom []time.Time
+	h := loki.TailHandler{
+		Resuming: func(_ context.Context, start time.Time) error {
+			resumedFrom = append(resumedFrom, start)
+			return nil
+		},
+		Entries: func(loki.StreamEntry) error {
+			if len(resumedFrom) > 0 {
+				cancel()
+			}
+			return nil
+		},
+	}
 
-	err := openTail(t, newTailClient(t, srv.URL), loki.TailRequest{Query: `{app="a"}`, Limit: 10}).Run(ctx, c.handler())
+	err := openTail(t, newTailClient(t, srv.URL), loki.TailRequest{Query: `{app="a"}`, Limit: 10}).Run(ctx, h)
 
 	require.ErrorIs(t, err, context.Canceled)
-	assert.Equal(t, []string{"a:one", "a:two", "a:three", "a:four", "a:five"}, c.lines)
-	require.Len(t, c.reconnects, 1)
-	assert.Equal(t, 1, c.reconnects[0].Attempt)
+	require.Len(t, resumedFrom, 1)
+	assert.True(t, time.Unix(0, 200).Equal(resumedFrom[0]), "resumed from %v", resumedFrom[0])
 	resumed := srv.request(t, 1).URL.Query()
 	assert.Equal(t, "200", resumed.Get("start"))
 	assert.Equal(t, "10", resumed.Get("limit"))
+}
+
+func TestTail_Run_ShouldStopWhenResumingRefuses(t *testing.T) {
+	srv := newTailServer(t, func(_ int, w http.ResponseWriter, r *http.Request) {
+		upgradeAndSend(t, w, r, true)
+	})
+	errBlocked := errors.New("query blocked")
+	start := time.Unix(0, 1_700_000_000_000_000_000)
+	var resumedFrom time.Time
+
+	err := openTail(t, newTailClient(t, srv.URL), loki.TailRequest{Query: `{app="a"}`, Start: start}).Run(t.Context(), loki.TailHandler{
+		Resuming: func(_ context.Context, s time.Time) error {
+			resumedFrom = s
+			return errBlocked
+		},
+	})
+
+	require.ErrorIs(t, err, errBlocked)
+	assert.True(t, start.Equal(resumedFrom), "resumed from %v, want the original start %v", resumedFrom, start)
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	assert.Len(t, srv.requests, 1, "a refused resume must not dial")
 }
 
 func TestTail_Run_StopsReconnecting(t *testing.T) {

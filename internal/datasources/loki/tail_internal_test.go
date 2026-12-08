@@ -4,52 +4,92 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/grafana/gcx/internal/gcxerrors"
+	"github.com/grafana/gcx/internal/query/loki"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestTailEmitter_Finish(t *testing.T) {
-	errLost := errors.New("lost the Loki tail connection and could not reconnect after 5 attempts: EOF")
+func TestTailEmitter_Finish_ShouldReportTheOutcome(t *testing.T) {
+	errLost := &loki.TailLostError{Attempts: 5, Err: errors.New("EOF")}
+	errRefused := &loki.TailRefusedError{StatusCode: http.StatusForbidden, Body: "access denied"}
+	errCredentials := &loki.TailCredentialError{Err: errors.New("token refresh failed: refresh token expired")}
+	errBlocked := gcxerrors.DetailedError{Summary: gcxerrors.SummaryQueryBlocked, Details: "estimated scan 2.0 TiB"}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	tests := map[string]struct {
-		format      string
-		ctx         context.Context //nolint:containedctx // each case runs finish under its own context
-		runErr      error
-		wantStdout  string
-		wantErr     error
-		wantEmitted bool
+		format string
+		ctx    context.Context //nolint:containedctx // each case runs finish under its own context
+		runErr error
+		// wantStdout is the exact terminal line, or empty for none.
+		wantStdout string
+		// wantExit is the exit code an EmittedError carries, or 0 when the
+		// error is returned for ordinary reporting.
+		wantExit int
+		wantErr  error
 	}{
-		"interrupted json tail succeeds with ok stream_end": {
+		"interrupted json tail ends with a cancelled stream_end": {
 			format:     tailFormatJSON,
 			ctx:        cancelled,
 			runErr:     context.Canceled,
-			wantStdout: `{"type":"gcx.stream_end","schema_version":"1","ok":true}` + "\n",
+			wantStdout: `{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Operation cancelled","details":"the tail was interrupted","exitCode":5}}`,
+			wantExit:   gcxerrors.ExitCancelled,
+			wantErr:    context.Canceled,
 		},
-		"interrupted text tail succeeds silently": {
-			format: tailFormatText,
-			ctx:    cancelled,
-			runErr: context.Canceled,
+		"interrupted text tail returns the cancellation": {
+			format:  tailFormatText,
+			ctx:     cancelled,
+			runErr:  context.Canceled,
+			wantErr: context.Canceled,
 		},
-		"failed json tail ends with an error stream_end": {
-			format:      tailFormatJSON,
-			ctx:         context.Background(),
-			runErr:      errLost,
-			wantStdout:  `{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"lost the Loki tail connection and could not reconnect after 5 attempts: EOF","exitCode":1}}` + "\n",
-			wantErr:     errLost,
-			wantEmitted: true,
+		"lost json tail ends with a network error": {
+			format:     tailFormatJSON,
+			ctx:        context.Background(),
+			runErr:     errLost,
+			wantStdout: `{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Network error","details":"lost the Loki tail connection and could not reconnect after 5 attempts: EOF","exitCode":1}}`,
+			wantExit:   gcxerrors.ExitGeneralError,
+			wantErr:    errLost,
+		},
+		"forbidden reconnect ends json with an authorisation failure": {
+			format:     tailFormatJSON,
+			ctx:        context.Background(),
+			runErr:     errRefused,
+			wantStdout: `{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Authorization failed","details":"the server refused the Loki tail connection with HTTP 403: access denied","exitCode":3}}`,
+			wantExit:   gcxerrors.ExitAuthFailure,
+			wantErr:    errRefused,
+		},
+		"credential failure ends json with an authentication failure": {
+			format:     tailFormatJSON,
+			ctx:        context.Background(),
+			runErr:     errCredentials,
+			wantStdout: `{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Authentication failed","details":"Could not produce credentials for the Loki tail: token refresh failed: refresh token expired","exitCode":3}}`,
+			wantExit:   gcxerrors.ExitAuthFailure,
+			wantErr:    errCredentials,
+		},
+		"blocked resume ends json with the guardrail refusal": {
+			format:     tailFormatJSON,
+			ctx:        context.Background(),
+			runErr:     errBlocked,
+			wantStdout: `{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Query blocked","details":"estimated scan 2.0 TiB","exitCode":1}}`,
+			wantExit:   gcxerrors.ExitGeneralError,
 		},
 		"failed text tail returns the error for ordinary reporting": {
 			format:  tailFormatText,
 			ctx:     context.Background(),
 			runErr:  errLost,
 			wantErr: errLost,
+		},
+		"forbidden text reconnect returns an HTTP status error": {
+			format:  tailFormatText,
+			ctx:     context.Background(),
+			runErr:  errRefused,
+			wantErr: errRefused,
 		},
 	}
 	for name, tc := range tests {
@@ -59,16 +99,28 @@ func TestTailEmitter_Finish(t *testing.T) {
 
 			err := e.finish(tc.ctx, tc.runErr)
 
-			assert.Equal(t, tc.wantStdout, stdout.String())
-			if tc.wantErr == nil {
-				require.NoError(t, err)
+			assert.Equal(t, tc.wantStdout, strings.TrimSuffix(stdout.String(), "\n"))
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
+			emitted, isEmitted := errors.AsType[*gcxerrors.EmittedError](err)
+			if tc.wantExit == 0 {
+				assert.False(t, isEmitted, "error %v must be reported, not emitted", err)
 				return
 			}
-			require.ErrorIs(t, err, tc.wantErr)
-			var emitted *gcxerrors.EmittedError
-			assert.Equal(t, tc.wantEmitted, errors.As(err, &emitted))
+			require.True(t, isEmitted, "error %v must be emitted", err)
+			assert.Equal(t, tc.wantExit, emitted.Code)
 		})
 	}
+}
+
+func TestTailEmitter_Finish_ShouldSucceedWhenTheTailEnds(t *testing.T) {
+	var stdout bytes.Buffer
+	e := newTailEmitter(&stdout, &bytes.Buffer{}, tailFormatJSON)
+
+	require.NoError(t, e.finish(context.Background(), nil))
+	// Exact lines, not JSONEq: the envelope fields must come first.
+	assert.Equal(t, []string{`{"type":"gcx.stream_end","schema_version":"1","ok":true}`}, strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n"))
 }
 
 func TestTailEmitter_Dropped(t *testing.T) {

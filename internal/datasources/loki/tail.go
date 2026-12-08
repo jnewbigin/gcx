@@ -110,16 +110,19 @@ for line bodies only. -o json, and agent mode, emit one gcx.stream_event JSON
 object per line and end with a gcx.stream_end event.
 
 On Grafana Cloud targets, the query cost guardrail refuses an over-broad
-stream selector, and with --since it also checks the replayed window. Pass
---force to tail a query you know is wide.`,
+stream selector. It also checks the replayed window, with --since and before
+every reconnect, and a refusal on reconnect ends the tail. Pass --force to
+tail a query you know is wide.
+
+An interrupt (Ctrl-C) ends the tail with exit code 5.`,
 		Args: cobra.RangeArgs(0, 1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := opts.Validate(); err != nil {
-				return err
+				return gcxerrors.NewCommandUsageError(cmd, "", err)
 			}
 			expr, err := opts.expr.ResolveExpr(args, 0)
 			if err != nil {
-				return err
+				return gcxerrors.NewCommandUsageError(cmd, "", err)
 			}
 			if !loki.IsLogQuery(expr) {
 				return gcxerrors.DetailedError{
@@ -150,9 +153,10 @@ stream selector, and with --since it also checks the replayed window. Pass
 				return fmt.Errorf("failed to create client: %w", err)
 			}
 
+			stderr := cmd.ErrOrStderr()
 			now := time.Now()
 			start := now.Add(-opts.since)
-			if err := guardTail(ctx, cfgCtx, cfg, client, cmd.ErrOrStderr(), opts.Force, datasourceUID, expr, opts.since > 0, start, now); err != nil {
+			if err := guardTail(ctx, cfgCtx, cfg, client, stderr, opts.Force, datasourceUID, expr, opts.since > 0, start, now); err != nil {
 				return err
 			}
 
@@ -162,8 +166,14 @@ stream selector, and with --since it also checks the replayed window. Pass
 			}
 			defer tail.Close()
 
-			emitter := newTailEmitter(cmd.OutOrStdout(), cmd.ErrOrStderr(), opts.Output)
-			return emitter.finish(ctx, tail.Run(ctx, emitter.handler()))
+			emitter := newTailEmitter(cmd.OutOrStdout(), stderr, opts.Output)
+			handler := emitter.handler()
+			// A reconnect replays everything since the newest line printed, which
+			// for a quiet filter over a busy stream can be hours of history.
+			handler.Resuming = func(ctx context.Context, start time.Time) error {
+				return guardTail(ctx, cfgCtx, cfg, client, stderr, opts.Force, datasourceUID, expr, true, start, time.Now())
+			}
+			return emitter.finish(ctx, tail.Run(ctx, handler))
 		},
 	}
 
@@ -177,10 +187,31 @@ stream selector, and with --since it also checks the replayed window. Pass
 	return cmd
 }
 
-// tailOpenError explains why a tail could not be opened. An authentication
-// or authorisation refusal becomes an HTTP status error, so the shared
-// converter reports it with the usual exit code and remediation.
+// tailConnectionError reports whether err is a refusal or credential failure
+// that tailOpenError explains.
+func tailConnectionError(err error) bool {
+	if _, ok := errors.AsType[*loki.TailRefusedError](err); ok {
+		return true
+	}
+	_, ok := errors.AsType[*loki.TailCredentialError](err)
+	return ok
+}
+
+// tailOpenError explains why a tail connection could not be opened. An
+// authentication or authorisation refusal becomes an HTTP status error, so
+// the shared converter reports it with the usual exit code and remediation,
+// and credentials that cannot be produced are reported as an authentication
+// failure.
 func tailOpenError(err error) error {
+	if credErr, ok := errors.AsType[*loki.TailCredentialError](err); ok {
+		return gcxerrors.DetailedError{
+			Summary:     gcxerrors.SummaryAuthenticationFailed,
+			Details:     "Could not produce credentials for the Loki tail: " + credErr.Error(),
+			Parent:      credErr,
+			Suggestions: []string{"Re-authenticate if needed: gcx login"},
+			ExitCode:    new(gcxerrors.ExitAuthFailure),
+		}
+	}
 	refused, ok := errors.AsType[*loki.TailRefusedError](err)
 	if !ok {
 		return fmt.Errorf("failed to open the Loki tail: %w", err)
@@ -294,6 +325,7 @@ type tailEndEvent struct {
 
 type tailEndError struct {
 	Summary  string `json:"summary"`
+	Details  string `json:"details"`
 	ExitCode int    `json:"exitCode"`
 }
 
@@ -380,29 +412,72 @@ func (e *tailEmitter) reconnecting(r loki.TailReconnect) {
 }
 
 // finish reports how the tail ended and returns the command's error, after
-// warning about any dropped lines not yet reported. An interrupt is the
-// normal end of a tail and succeeds. In JSON mode the
-// terminal gcx.stream_end line is written first, and a failure is returned as
-// an EmittedError so nothing more lands on stdout.
+// warning about any dropped lines not yet reported. A nil runErr succeeds. In
+// text and raw modes any other outcome is returned for ordinary error
+// reporting, with a reconnect refusal converted like a refused open. In JSON
+// mode the terminal gcx.stream_end line is written first, with the summary
+// and exit code of the outcome, and the outcome is returned as an
+// EmittedError with that exit code. A stdout write failure is returned as is.
 func (e *tailEmitter) finish(ctx context.Context, runErr error) error {
 	e.reportDropped()
 	if e.writeErr != nil {
 		return e.writeErr
 	}
-	interrupted := runErr != nil && ctx.Err() != nil && errors.Is(runErr, ctx.Err())
-	if runErr == nil || interrupted {
+	if runErr == nil {
 		if e.format != tailFormatJSON {
 			return nil
 		}
 		return e.end(nil)
 	}
+	if tailConnectionError(runErr) {
+		runErr = tailOpenError(runErr)
+	}
 	if e.format != tailFormatJSON {
 		return runErr
 	}
-	if err := e.end(&tailEndError{Summary: runErr.Error(), ExitCode: gcxerrors.ExitGeneralError}); err != nil {
+	outcome := tailOutcome(ctx, runErr)
+	if err := e.end(&outcome); err != nil {
 		return err
 	}
-	return gcxerrors.NewEmittedError(gcxerrors.ExitGeneralError, runErr)
+	return gcxerrors.NewEmittedError(outcome.ExitCode, runErr)
+}
+
+// tailOutcome classifies how a failed or interrupted tail ended, using the
+// exit codes the ordinary error converter assigns to the same errors.
+func tailOutcome(ctx context.Context, err error) tailEndError {
+	outcome := tailEndError{
+		Summary:  gcxerrors.SummaryUnexpectedError,
+		Details:  err.Error(),
+		ExitCode: gcxerrors.ExitGeneralError,
+	}
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.Cause(ctx))) {
+		outcome.Summary = gcxerrors.SummaryOperationCancelled
+		outcome.Details = "the tail was interrupted"
+		outcome.ExitCode = gcxerrors.ExitCancelled
+		return outcome
+	}
+	if detailed, ok := errors.AsType[gcxerrors.DetailedError](err); ok {
+		outcome.Summary = detailed.Summary
+		if detailed.Details != "" {
+			outcome.Details = detailed.Details
+		}
+		if detailed.ExitCode != nil {
+			outcome.ExitCode = *detailed.ExitCode
+		}
+		return outcome
+	}
+	if statusErr, ok := errors.AsType[*gcxerrors.HTTPStatusError](err); ok {
+		outcome.Summary = gcxerrors.SummaryAuthenticationFailed
+		if statusErr.Status == http.StatusForbidden {
+			outcome.Summary = gcxerrors.SummaryAuthorizationFailed
+		}
+		outcome.ExitCode = gcxerrors.ExitAuthFailure
+		return outcome
+	}
+	if _, ok := errors.AsType[*loki.TailLostError](err); ok {
+		outcome.Summary = gcxerrors.SummaryNetworkError
+	}
+	return outcome
 }
 
 func (e *tailEmitter) end(endErr *tailEndError) error {

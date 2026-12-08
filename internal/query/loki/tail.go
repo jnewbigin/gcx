@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/grafana/gcx/internal/httputils"
+	"github.com/grafana/grafana-app-sdk/logging"
 	"k8s.io/client-go/rest"
 )
 
@@ -59,6 +60,10 @@ type TailHandler struct {
 	Dropped func(count int)
 	// Reconnecting is called before each reconnect attempt.
 	Reconnecting func(TailReconnect)
+	// Resuming is called after each reconnect delay and before the dial, with
+	// the start the reconnect replays from. A non-nil error stops the tail
+	// without dialling and is returned by Run.
+	Resuming func(ctx context.Context, start time.Time) error
 }
 
 // TailReconnect describes one reconnect attempt after a tail connection was
@@ -85,6 +90,30 @@ func (e *TailRefusedError) Error() string {
 	}
 	return msg
 }
+
+// TailCredentialError reports that the credentials for a tail connection
+// could not be produced, for example because an OAuth token could not be
+// refreshed. Retrying the connection cannot fix it.
+type TailCredentialError struct {
+	Err error
+}
+
+func (e *TailCredentialError) Error() string { return e.Err.Error() }
+
+func (e *TailCredentialError) Unwrap() error { return e.Err }
+
+// TailLostError reports that a tail connection was lost and every reconnect
+// attempt failed. Err is the last connection failure.
+type TailLostError struct {
+	Attempts int
+	Err      error
+}
+
+func (e *TailLostError) Error() string {
+	return fmt.Sprintf("lost the Loki tail connection and could not reconnect after %d attempts: %v", e.Attempts, e.Err)
+}
+
+func (e *TailLostError) Unwrap() error { return e.Err }
 
 // Tail is an open live tail of a Loki datasource. It is not safe for
 // concurrent use.
@@ -123,7 +152,9 @@ func (c *Client) OpenTail(ctx context.Context, datasourceUID string, req TailReq
 // error, or a lost connection cannot be re-established. A lost connection is
 // re-opened with bounded exponential backoff, resuming from the newest
 // entry already delivered. Run returns ctx.Err() after cancellation, the
-// callback's error, or an error wrapping the last connection failure. The
+// error of a callback, a *TailRefusedError when a reconnect is refused with a
+// non-5xx status, a *TailCredentialError when the credentials cannot be
+// produced, or a *TailLostError once the reconnect attempts run out. The
 // connection is closed when Run returns.
 func (t *Tail) Run(ctx context.Context, h TailHandler) error {
 	attempt := 0
@@ -139,11 +170,12 @@ func (t *Tail) Run(ctx context.Context, h TailHandler) error {
 		if delivered || time.Since(opened) >= tailStableAfter {
 			attempt = 0
 		}
+		t.cursor.resume()
 
 		for {
 			attempt++
 			if attempt > tailMaxReconnects {
-				return fmt.Errorf("lost the Loki tail connection and could not reconnect after %d attempts: %w", tailMaxReconnects, err)
+				return &TailLostError{Attempts: tailMaxReconnects, Err: err}
 			}
 			delay := t.backoff(attempt)
 			if h.Reconnecting != nil {
@@ -152,7 +184,13 @@ func (t *Tail) Run(ctx context.Context, h TailHandler) error {
 			if sleepErr := sleepContext(ctx, delay); sleepErr != nil {
 				return sleepErr
 			}
-			conn, dialErr := t.dial(ctx, t.resumeStart())
+			start := t.resumeStart()
+			if h.Resuming != nil {
+				if resumeErr := h.Resuming(ctx, start); resumeErr != nil {
+					return resumeErr
+				}
+			}
+			conn, dialErr := t.dial(ctx, start)
 			if dialErr == nil {
 				t.conn = conn
 				break
@@ -160,8 +198,10 @@ func (t *Tail) Run(ctx context.Context, h TailHandler) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			var refused *TailRefusedError
-			if errors.As(dialErr, &refused) && refused.StatusCode < http.StatusInternalServerError {
+			if _, ok := errors.AsType[*TailCredentialError](dialErr); ok {
+				return dialErr
+			}
+			if refused, ok := errors.AsType[*TailRefusedError](dialErr); ok && refused.StatusCode < http.StatusInternalServerError {
 				return dialErr
 			}
 			err = dialErr
@@ -252,7 +292,7 @@ func (t *Tail) deliver(data []byte, h TailHandler) error {
 			if err != nil {
 				return err
 			}
-			if t.cursor.admit(nanos, streamKey, entry.Line) {
+			if t.cursor.admit(nanos, streamKey, entry) {
 				stream.Values = append(stream.Values, entry)
 			}
 		}
@@ -304,44 +344,82 @@ func decodeTailValue(raw []json.RawMessage) (LogEntry, int64, error) {
 
 // tailCursor remembers the newest timestamp delivered and the entries
 // delivered at exactly that timestamp. A reconnect resumes from that
-// timestamp, so Loki replays those entries again; admit drops them.
+// timestamp, so Loki replays those entries once more; after resume, admit
+// drops each of them once. Entries on one connection are never dropped,
+// so identical entries Loki sends live are all delivered.
 type tailCursor struct {
+	started  bool
 	newest   int64
-	atNewest map[string]struct{}
+	boundary []tailDelivered
+	// replayed counts, by tailEntryKey, the boundary entries the current
+	// connection is expected to send again.
+	replayed map[string]int
 }
 
-// admit reports whether the entry with timestamp nanos, stream labels key
-// streamKey and body line has not been delivered yet, and records it as
-// delivered when it has not. Entries older than the newest timestamp are
-// always admitted: a resumed tail only replays from the newest timestamp, so
-// they cannot be repeats.
-func (c *tailCursor) admit(nanos int64, streamKey, line string) bool {
-	switch {
-	case nanos > c.newest || c.atNewest == nil:
-		c.newest = nanos
-		if c.atNewest == nil {
-			c.atNewest = make(map[string]struct{}, 1)
-		} else {
-			clear(c.atNewest)
-		}
-		c.atNewest[streamKey+"\x00"+line] = struct{}{}
-		return true
-	case nanos == c.newest:
-		key := streamKey + "\x00" + line
-		if _, seen := c.atNewest[key]; seen {
+// tailDelivered is one entry delivered at the cursor's newest timestamp.
+type tailDelivered struct {
+	streamKey string
+	entry     LogEntry
+}
+
+// admit reports whether the entry with timestamp nanos on the stream with
+// labels key streamKey should be delivered, and records it when it should.
+// It returns false only for an entry that matches, by stream, line and
+// metadata, a boundary entry not yet seen again since the last resume.
+// Entries older than the newest timestamp are always admitted.
+func (c *tailCursor) admit(nanos int64, streamKey string, entry LogEntry) bool {
+	if nanos == c.newest && len(c.replayed) > 0 {
+		key := tailEntryKey(streamKey, entry)
+		if n := c.replayed[key]; n > 0 {
+			if n == 1 {
+				delete(c.replayed, key)
+			} else {
+				c.replayed[key] = n - 1
+			}
 			return false
 		}
-		c.atNewest[key] = struct{}{}
-		return true
-	default:
-		return true
 	}
+	switch {
+	case !c.started || nanos > c.newest:
+		c.started = true
+		c.newest = nanos
+		c.boundary = append(c.boundary[:0], tailDelivered{streamKey: streamKey, entry: entry})
+		if len(c.replayed) > 0 {
+			clear(c.replayed)
+		}
+	case nanos == c.newest:
+		c.boundary = append(c.boundary, tailDelivered{streamKey: streamKey, entry: entry})
+	}
+	return true
+}
+
+// resume marks every boundary entry as expected once more, replacing any
+// expectations left from an earlier resume.
+func (c *tailCursor) resume() {
+	if len(c.boundary) == 0 {
+		return
+	}
+	if c.replayed == nil {
+		c.replayed = make(map[string]int, len(c.boundary))
+	} else {
+		clear(c.replayed)
+	}
+	for _, d := range c.boundary {
+		c.replayed[tailEntryKey(d.streamKey, d.entry)]++
+	}
+}
+
+// tailEntryKey identifies an entry within one timestamp by its stream
+// labels, line, structured metadata and parsed labels, as Loki's own entry
+// deduplication does.
+func tailEntryKey(streamKey string, entry LogEntry) string {
+	return streamKey + "\x00" + entry.Line + "\x00" + labelsKey(entry.StructuredMetadata) + "\x00" + labelsKey(entry.Parsed)
 }
 
 // resumeStart returns the start time for a reconnect: the newest delivered
 // timestamp, or the original start when nothing has been delivered yet.
 func (t *Tail) resumeStart() time.Time {
-	if t.cursor.atNewest == nil {
+	if !t.cursor.started {
 		return t.req.Start
 	}
 	return time.Unix(0, t.cursor.newest)
@@ -356,7 +434,7 @@ func (t *Tail) dial(ctx context.Context, start time.Time) (*websocket.Conn, erro
 	}
 	header, err := t.client.restConfig.AuthHeader(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &TailCredentialError{Err: err}
 	}
 	header.Set(httputils.CallerIDHeader, httputils.CallerIDValue)
 	header.Set(queryTagsHeader, "Source=gcx")
@@ -373,20 +451,25 @@ func (t *Tail) dial(ctx context.Context, start time.Time) (*websocket.Conn, erro
 		proxy = http.ProxyFromEnvironment
 	}
 	dialer := websocket.Dialer{
+		NetDialContext:   t.client.restConfig.Dial,
 		Proxy:            proxy,
 		TLSClientConfig:  tlsConfig,
 		HandshakeTimeout: tailHandshakeTimeout,
 	}
 
+	logger := logging.FromContext(ctx)
+	logger.Debug("Opening Loki tail", "datasource", t.datasourceUID, "start", start)
 	conn, resp, err := dialer.DialContext(ctx, target, header)
 	if err != nil {
 		if resp != nil {
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, tailRefusalBodyLimit))
+			logger.Debug("Loki tail refused", "status", resp.StatusCode)
 			return nil, &TailRefusedError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
 		}
 		return nil, fmt.Errorf("connecting to the Loki tail endpoint: %w", err)
 	}
+	logger.Debug("Loki tail open", "status", resp.StatusCode)
 	return conn, nil
 }
 

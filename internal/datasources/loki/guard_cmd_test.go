@@ -2,10 +2,14 @@ package loki_test
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/gorilla/websocket"
 	"github.com/grafana/gcx/internal/agent"
 	dsloki "github.com/grafana/gcx/internal/datasources/loki"
 	"github.com/grafana/gcx/internal/gcxerrors"
@@ -202,6 +206,58 @@ func execGuardedTailCmd(t *testing.T, args ...string) (string, string, int, int,
 
 	err := root.Execute()
 	return stdout.String(), stderr.String(), indexStatsRequests, tailRequests, err
+}
+
+func TestGuardedTailCmd_ShouldGuardTheReplayOfEachReconnect(t *testing.T) {
+	policySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(enforcePolicy))
+	}))
+	defer policySrv.Close()
+	dsloki.SetPolicyURLOverride(t, policySrv.URL)
+
+	prev := agent.IsAgentMode()
+	agent.SetFlag(true)
+	t.Cleanup(func() { agent.SetFlag(prev) })
+
+	var indexStatsRequests, otherRequests int
+	var tailRequests atomic.Int32
+	grafana := newGuardTestServer(t, &indexStatsRequests, &otherRequests)
+	defer grafana.Close()
+	// The first tail connection is accepted and then dropped, so the command
+	// has to reconnect; the fake index/stats estimate is over budget.
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/loki/api/v1/tail") {
+			grafana.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		tailRequests.Add(1)
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	loader := &providers.ConfigLoader{}
+	loader.SetConfigFile(writeGuardTestConfig(t, srv.URL))
+	root := &cobra.Command{Use: "test", SilenceUsage: true, SilenceErrors: true}
+	root.AddCommand(dsloki.TailCmd(loader))
+	var stdout bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs([]string{"tail", "-d", "loki-uid", `{app="foo"}`})
+
+	err := root.Execute()
+
+	emitted, ok := errors.AsType[*gcxerrors.EmittedError](err)
+	require.True(t, ok, "want an emitted error, got %v", err)
+	assert.Equal(t, gcxerrors.ExitGeneralError, emitted.Code)
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	assert.Contains(t, lines[len(lines)-1], `"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Query blocked"`)
+	assert.Equal(t, 1, indexStatsRequests, "the reconnect, not the first connection, estimates its replay")
+	assert.Equal(t, int32(1), tailRequests.Load(), "a blocked reconnect must not dial")
 }
 
 func TestGuardedCmd_AutoApproveDoesNotBypassTheGuard(t *testing.T) {

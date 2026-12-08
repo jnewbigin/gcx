@@ -3,6 +3,7 @@ package loki_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -124,9 +125,10 @@ func executeTail(t *testing.T, loader *providers.ConfigLoader, wantLines int, ar
 
 func TestTailCmd_StreamsUntilInterrupted(t *testing.T) {
 	tests := map[string]struct {
-		output    string
-		wantLines int
-		want      string
+		output      string
+		wantLines   int
+		want        string
+		wantEmitted bool
 	}{
 		"text": {
 			output:    "text",
@@ -139,12 +141,13 @@ func TestTailCmd_StreamsUntilInterrupted(t *testing.T) {
 			wantLines: 2,
 			want:      "payment declined\nupstream timeout\n",
 		},
-		"json ends with a successful stream_end": {
+		"json ends with a cancelled stream_end": {
 			output:    "json",
 			wantLines: 2,
 			want: `{"type":"gcx.stream_event","schema_version":"1","event":"log","stream":{"app":"checkout"},"timestamp":"1711893600000000000","line":"payment declined"}` + "\n" +
 				`{"type":"gcx.stream_event","schema_version":"1","event":"log","stream":{"app":"checkout"},"timestamp":"1711893601000000000","line":"upstream timeout"}` + "\n" +
-				`{"type":"gcx.stream_end","schema_version":"1","ok":true}` + "\n",
+				`{"type":"gcx.stream_end","schema_version":"1","ok":false,"error":{"summary":"Operation cancelled","details":"the tail was interrupted","exitCode":5}}` + "\n",
+			wantEmitted: true,
 		},
 	}
 	for name, tc := range tests {
@@ -153,7 +156,13 @@ func TestTailCmd_StreamsUntilInterrupted(t *testing.T) {
 
 			stdout, err := executeTail(t, loader, tc.wantLines, "-d", "loki-uid", "-o", tc.output, `{app="checkout"}`)
 
-			require.NoError(t, err)
+			// The interrupt reaches main as a cancellation, which exits 5.
+			require.ErrorIs(t, err, context.Canceled)
+			emitted, isEmitted := errors.AsType[*gcxerrors.EmittedError](err)
+			require.Equal(t, tc.wantEmitted, isEmitted)
+			if isEmitted {
+				assert.Equal(t, gcxerrors.ExitCancelled, emitted.Code)
+			}
 			assert.Equal(t, tc.want, stdout)
 		})
 	}
@@ -248,7 +257,10 @@ func TestTailCmd_ValidatesFlags(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := executeTail(t, &providers.ConfigLoader{}, 1, tc.args...)
 
-			require.ErrorContains(t, err, tc.wantErr)
+			usageErr, ok := errors.AsType[*gcxerrors.UsageError](err)
+			require.True(t, ok, "want a usage error, got %T: %v", err, err)
+			assert.Contains(t, usageErr.Error(), tc.wantErr)
+			assert.Equal(t, "test tail [EXPR] [flags]", usageErr.Expected)
 		})
 	}
 }
